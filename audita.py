@@ -8,6 +8,7 @@ import ctypes
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -27,7 +28,8 @@ except ImportError:
 CATEGORIES = ("positive", "negative", "uncertain", "reassigned", "multitaxa")
 COLUMNS = [
     "observationID", "mediaID", "scientificNameProposed", "validationCategory",
-    "scientificNameValidated", "classifiedBy", "favorite", "fileName", "validationComment"
+    "scientificNameValidated", "classifiedBy", "favorite", "fileName", "validationComment",
+    "classificationTimestamp"
 ]
 AUDIO_EXT = {".wav", ".wave", ".flac", ".ogg"}
 ALL_SPECIES = "All species"
@@ -75,6 +77,12 @@ CATEGORY_INFO = {
     "reassigned": {"label": "Reassigned", "color": VIOLETA_REASIGNADO, "hover": VIOLETA_REASIGNADO_HOVER, "text": "#1F2937"},
     "multitaxa": {"label": "Multitaxa", "color": AZUL_MULTITAXA, "hover": AZUL_MULTITAXA_HOVER, "text": "#1F2937"},
 }
+
+
+def classification_timestamp_iso():
+    """ISO 8601 timestamp in Colombia time (UTC-05:00), to whole seconds."""
+    colombia_time = timezone(timedelta(hours=-5))
+    return datetime.now(colombia_time).isoformat(timespec="seconds")
 
 
 def extract_metadata(filename):
@@ -134,7 +142,7 @@ def magma_colors(norm):
 class ValidatorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("audita 1.0 — Segment validation tool")
+        self.root.title("audita 1.0 — Audio segment validation tool")
         self.root.geometry("1440x900")
         self.root.minsize(1200, 700)
         ctk.set_appearance_mode("dark")
@@ -537,6 +545,14 @@ class ValidatorApp:
         if not enabled:
             self.species_var.set("")
 
+    def confirm_or_revalidate(self):
+        """Store the current explicit classification with a fresh ISO 8601 timestamp.
+
+        This includes confirming the same category again. Passive saves preserve
+        the previous timestamp instead.
+        """
+        self.save(classification_confirmed=True)
+
     def set_category(self, code):
         if not self.files or not self.validator_ready():
             return
@@ -550,7 +566,7 @@ class ValidatorApp:
         if code in ("reassigned", "multitaxa"):
             self.species_entry.focus_set()
             return
-        self.save()
+        self.confirm_or_revalidate()
         self.advance_after_classification()
 
     def confirm_scientific_name(self, event=None):
@@ -558,7 +574,7 @@ class ValidatorApp:
             if not self.species_var.get().strip():
                 messagebox.showwarning("Name required", "Enter the scientific name before continuing.")
                 return
-            self.save()
+            self.confirm_or_revalidate()
             self.advance_after_classification()
         else:
             self.save()
@@ -785,6 +801,7 @@ class ValidatorApp:
                         "scientificNameValidated": row.get("scientificNameValidated", ""),
                         "fileName": key,
                         "validationComment": row.get("validationComment", ""),
+                        "classificationTimestamp": row.get("classificationTimestamp", ""),
                         "favorite": "true" if str(row.get("favorite", "")).lower() in ("true", "1", "yes") else "false",
                     }
                     if "favorite" in row:
@@ -1016,7 +1033,7 @@ class ValidatorApp:
                 encoding="utf-8",
             )
 
-    def save(self):
+    def save(self, *, classification_confirmed=False):
         if not self.files or not self.validator_ready():
             return
         key = self.current_key()
@@ -1027,6 +1044,16 @@ class ValidatorApp:
             return
         if category in ("reassigned", "multitaxa") and not scientific:
             return
+        previous = self.rows.get(key, {})
+        # Editing a comment, navigating or exporting must not re-date a validation.
+        # A different category is not stored until the user confirms it.
+        if not classification_confirmed and previous.get("validationCategory") != category:
+            return
+        # Any explicit revalidation, even with unchanged category, updates the timestamp.
+        timestamp = (
+            classification_timestamp_iso() if classification_confirmed
+            else previous.get("classificationTimestamp", "")
+        )
         media, _, _ = extract_metadata(self.files[self.index].name)
         was_incomplete = any(
             self.rows.get(str(path.relative_to(self.folder)), {}).get("validationCategory") not in CATEGORIES
@@ -1041,6 +1068,7 @@ class ValidatorApp:
             "scientificNameValidated": scientific if category in ("reassigned", "multitaxa") else "",
             "fileName": key,
             "validationComment": comment,
+            "classificationTimestamp": timestamp,
             "favorite": "true" if key in self.favorites else "false",
         }
         self.write_csv(self.csv_path)
@@ -1070,6 +1098,7 @@ class ValidatorApp:
                             "scientificNameValidated": "",
                             "fileName": key,
                             "validationComment": "",
+                            "classificationTimestamp": "",
                         }
                     row["favorite"] = "true" if key in self.favorites else "false"
                     writer.writerow(row)
